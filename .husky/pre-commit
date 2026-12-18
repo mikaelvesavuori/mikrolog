@@ -1,4 +1,3 @@
-npx tsc
+npx tsc --noEmit
 npm test
 npm run lint
-git add .

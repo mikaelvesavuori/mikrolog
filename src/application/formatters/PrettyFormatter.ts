@@ -1,3 +1,4 @@
+import { bigintReplacer } from "./jsonReplacer.js";
 import type { Formatter } from "../../interfaces/Formatter.js";
 import type { LogOutput } from "../../interfaces/MikroLog.js";
 
@@ -42,7 +43,8 @@ export class PrettyFormatter implements Formatter {
   public format(log: LogOutput): string {
     const level = (log.level || "INFO").padEnd(5);
     const timestamp = log.timestamp || "";
-    const message = typeof log.message === "string" ? log.message : JSON.stringify(log.message);
+    const message =
+      typeof log.message === "string" ? log.message : JSON.stringify(log.message, bigintReplacer);
 
     const knownKeys = new Set([
       "level",
@@ -56,7 +58,7 @@ export class PrettyFormatter implements Formatter {
 
     const extras = Object.entries(log)
       .filter(([key]) => !knownKeys.has(key))
-      .map(([key, value]) => `${key}=${JSON.stringify(value)}`)
+      .map(([key, value]) => `${key}=${JSON.stringify(value, bigintReplacer)}`)
       .join(" ");
 
     const line = extras

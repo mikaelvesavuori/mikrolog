@@ -8,6 +8,9 @@ on:
     branches:
       - "main"
 
+permissions:
+  contents: read
+
 jobs:
   build:
     runs-on: ubuntu-latest
@@ -18,13 +21,17 @@ jobs:
         uses: actions/setup-node@v7
         with:
           node-version: 24
+          cache: npm
 
       - name: Install dependencies
         run: |
           npm ci
 
+      - name: Lint
+        run: npx @biomejs/biome check ./src ./tests
+
       - name: Compile
-        run: npx tsc
+        run: npx tsc --noEmit
 
       - name: Test
         run: npm test

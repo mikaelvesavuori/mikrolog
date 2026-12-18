@@ -456,6 +456,9 @@ In your static metadata you can add some extra security measures with two differ
 - `maskedValues`: Any items in this array will have `MASKED` as their value. Their keys will however remain untampered.
 
 You can redact or mask nested values by using dot syntax, for example `user.auth.token`.
+Array elements become part of the path using their index, for example `users.0.password`.
+Redacting an array element removes it from the array; keys of objects inside arrays are redacted
+as usual. Values inside arrays are otherwise kept verbatim (including empty strings and `null`).
 
 **Note**: These "meta" items will not themselves show up in your logs.
 

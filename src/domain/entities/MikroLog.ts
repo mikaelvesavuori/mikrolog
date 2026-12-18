@@ -1,5 +1,7 @@
 import { randomUUID } from "node:crypto";
 
+import { JsonFormatter } from "../../application/formatters/JsonFormatter.js";
+
 import type { Formatter } from "../../interfaces/Formatter.js";
 import type {
   DynamicMetadataOutput,
@@ -67,9 +69,20 @@ export class MikroLog {
     MikroLog.logBuffer = [];
     this.nextLogEnrichment = {};
     this.transport = null;
-    this.formatter = {
-      format: (log: LogOutput) => `${JSON.stringify(log)}\n`,
-    };
+    this.formatter = new JsonFormatter();
+  }
+
+  /**
+   * @description Deep-clone (plain JSON-ish) input so caller-held objects
+   * are never stored or mutated by reference. Returns a shallow clone as a
+   * fallback if the value is not JSON-serializable.
+   */
+  private static clone<T>(value: T): T {
+    try {
+      return JSON.parse(JSON.stringify(value));
+    } catch {
+      return (value && typeof value === "object" ? { ...value } : value) as T;
+    }
   }
 
   /**
@@ -86,7 +99,9 @@ export class MikroLog {
   public static start(input?: MikroLogInput): MikroLog {
     if (!MikroLog.instance) MikroLog.instance = new MikroLog();
 
-    MikroLog.metadataConfig = input?.metadataConfig || MikroLog.metadataConfig;
+    MikroLog.metadataConfig = input?.metadataConfig
+      ? MikroLog.clone(input.metadataConfig)
+      : MikroLog.metadataConfig;
     MikroLog.event = input?.event || MikroLog.event;
     MikroLog.context = input?.context || MikroLog.context;
     if (input?.metadataProvider) MikroLog.metadataProvider = input.metadataProvider;
@@ -110,7 +125,10 @@ export class MikroLog {
    * metadata provider (if any) for dynamic metadata extraction.
    */
   public static enrich(input: MikroLogInput) {
-    MikroLog.metadataConfig = Object.assign(MikroLog.metadataConfig, input.metadataConfig || {});
+    MikroLog.metadataConfig = {
+      ...MikroLog.metadataConfig,
+      ...(input.metadataConfig ? MikroLog.clone(input.metadataConfig) : {}),
+    };
     MikroLog.event = Object.assign(MikroLog.event, input.event || {});
     MikroLog.context = Object.assign(MikroLog.context, input.context || {});
     if (input.metadataProvider) MikroLog.metadataProvider = input.metadataProvider;
@@ -168,12 +186,10 @@ export class MikroLog {
    * @description Set sampling rate of `DEBUG` logs.
    */
   public setDebugSamplingRate(samplingPercent: number): number {
-    let fixedValue = samplingPercent;
-    if (typeof samplingPercent !== "number") return MikroLog.debugSamplingLevel;
+    if (typeof samplingPercent !== "number" || !Number.isFinite(samplingPercent))
+      return MikroLog.debugSamplingLevel;
 
-    if (samplingPercent < 0) fixedValue = 0;
-    if (samplingPercent > 100) fixedValue = 100;
-
+    const fixedValue = Math.min(100, Math.max(0, samplingPercent));
     MikroLog.debugSamplingLevel = fixedValue;
 
     return fixedValue;
@@ -296,8 +312,8 @@ export class MikroLog {
   private initDebugSampleLevel(): number {
     const envValue = process.env.MIKROLOG_SAMPLE_RATE;
     if (envValue) {
-      const isNumeric = !Number.isNaN(envValue) && !Number.isNaN(Number.parseFloat(envValue));
-      if (isNumeric) return Number.parseFloat(envValue);
+      const parsed = Number.parseFloat(envValue);
+      if (Number.isFinite(parsed)) return Math.min(100, Math.max(0, parsed));
     }
 
     return 100;
@@ -382,11 +398,27 @@ export class MikroLog {
    * @description Create the log envelope.
    */
   private createLog(log: LogInput): LogOutput {
-    const staticMetadata: any = JSON.parse(JSON.stringify(MikroLog.metadataConfig));
-    const redactedKeys = staticMetadata.redactedKeys ? staticMetadata.redactedKeys : undefined;
-    const maskedValues = staticMetadata.maskedValues ? staticMetadata.maskedValues : undefined;
-    if (redactedKeys) delete staticMetadata.redactedKeys;
-    if (maskedValues) delete staticMetadata.maskedValues;
+    // Deep-clone the static metadata so dynamic fields never leak back into it.
+    // A logger must never crash the surrounding app, so non-serializable
+    // config (cyclic refs, BigInt...) is dropped rather than thrown.
+    let staticMetadata: any;
+    try {
+      staticMetadata = JSON.parse(JSON.stringify(MikroLog.metadataConfig));
+    } catch {
+      staticMetadata = {};
+    }
+    if (!staticMetadata || typeof staticMetadata !== "object" || Array.isArray(staticMetadata))
+      staticMetadata = {};
+    const isStringArray = (value: unknown): value is string[] =>
+      Array.isArray(value) && value.every((item) => typeof item === "string");
+    const redactedKeys = isStringArray(staticMetadata.redactedKeys)
+      ? staticMetadata.redactedKeys
+      : undefined;
+    const maskedValues = isStringArray(staticMetadata.maskedValues)
+      ? staticMetadata.maskedValues
+      : undefined;
+    delete staticMetadata.redactedKeys;
+    delete staticMetadata.maskedValues;
 
     const dynamicMetadata = this.produceDynamicMetadata();
 
@@ -400,7 +432,7 @@ export class MikroLog {
         httpStatusCode: log.httpStatusCode,
       };
 
-      if (this.nextLogEnrichment && JSON.stringify(this.nextLogEnrichment) !== "{}")
+      if (this.nextLogEnrichment && Object.keys(this.nextLogEnrichment).length > 0)
         return { ...output, ...this.nextLogEnrichment };
 
       return output;
@@ -424,39 +456,66 @@ export class MikroLog {
     const filteredOutput: any = {};
 
     /**
-     * Recursive helper function to handle nested objects.
+     * Recursively transform a value: redact, mask, drop empties and rebuild
+     * objects and arrays into fresh containers. Returns `undefined` when the
+     * key should be omitted from its parent (redacted, or empty).
+     *
+     * Note that array elements become part of the dot-separated path using
+     * their index, so `users.0.password` redacts `password` of the first
+     * array element. Redacting an array element removes it entirely.
+     *
+     * `seen` tracks the ancestor chain so cyclic references are dropped
+     * instead of causing a stack overflow.
      */
-    const processEntry = (key: string, value: any, path: string[] = []) => {
+    const transformValue = (
+      key: string,
+      value: any,
+      path: string[],
+      seen: any[] = [],
+      arrayElement = false,
+    ): any => {
       const fullPath = [...path, key].join("."); // Construct the full path of the key
 
       // Check for redaction
-      if (redactedKeys?.includes(fullPath)) return;
+      if (redactedKeys?.includes(fullPath)) return undefined;
 
       // Check for masking
-      if (maskedValues?.includes(fullPath)) {
-        this.setNestedValue(filteredOutput, path, key, "MASKED");
-        return;
+      if (maskedValues?.includes(fullPath)) return "MASKED";
+
+      // Handle arrays (the index becomes part of the path)
+      if (Array.isArray(value)) {
+        if (seen.includes(value)) return undefined;
+        return value
+          .map((item, index) =>
+            transformValue(String(index), item, [...path, key], [...seen, value], true),
+          )
+          .filter((item) => item !== undefined);
       }
 
       // Handle nested objects
-      if (typeof value === "object" && value !== null && !Array.isArray(value)) {
+      if (typeof value === "object" && value !== null) {
+        if (seen.includes(value)) return undefined;
+        const nested: any = {};
         Object.entries(value).forEach(([nestedKey, nestedValue]) => {
-          processEntry(nestedKey, nestedValue, [...path, key]);
+          if (MikroLog.PROTECTED_KEYS.has(nestedKey)) return;
+          const result = transformValue(nestedKey, nestedValue, [...path, key], [...seen, value]);
+          if (result !== undefined) nested[nestedKey] = result;
         });
-      } else {
-        // Only add non-nested keys if not undefined, null, or empty
-        if (value || value === 0 || value === false) {
-          if (path.length) {
-            this.setNestedValue(filteredOutput, path, key, value);
-          } else {
-            filteredOutput[key] = value;
-          }
-        }
+
+        return Object.keys(nested).length > 0 ? nested : undefined;
       }
+
+      // Only add non-empty values (empties, undefined and null are dropped).
+      // Elements of arrays are kept verbatim (except when redacted).
+      if (arrayElement || value || value === 0 || value === false) return value;
+
+      return undefined;
     };
 
     Object.entries(logOutput).forEach(([key, value]) => {
-      processEntry(key, value);
+      if (MikroLog.PROTECTED_KEYS.has(key)) return;
+      const result = transformValue(key, value, []);
+      if (result !== undefined) filteredOutput[key] = result;
     });
 
     return filteredOutput;
@@ -465,36 +524,13 @@ export class MikroLog {
   private static readonly PROTECTED_KEYS = new Set(["__proto__", "prototype", "constructor"]);
 
   /**
-   * @description Utility function to set a nested value in an object.
-   * Protects against prototype pollution by refusing to traverse into,
-   * or assign onto, keys that can reach the global `Object.prototype`.
-   */
-  private setNestedValue(target: any, path: string[], key: string, value: any): void {
-    let current = target;
-
-    // Traverse the path to ensure the hierarchy exists
-    for (let i = 0; i < path.length; i++) {
-      const segment = String(path[i]);
-      if (MikroLog.PROTECTED_KEYS.has(segment)) return;
-      if (!current[segment] || typeof current[segment] !== "object") {
-        current[segment] = {}; // Create the object if it doesn't exist
-      }
-      current = current[segment];
-    }
-
-    // Set the final value
-    if (MikroLog.PROTECTED_KEYS.has(String(key))) return;
-    current[key] = value;
-  }
-
-  /**
    * @description Alphabetically sort the fields in the log object.
    */
   private sortOutput(input: LogOutput) {
     const sortedOutput: any = {};
 
     Object.entries(input)
-      .sort()
+      .sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0))
       .forEach(([key, value]) => {
         sortedOutput[key] = value;
       });

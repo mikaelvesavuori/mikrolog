@@ -13,6 +13,11 @@ export type TransportInput = {
    * The dataset to push logs to.
    */
   dataset: string;
+  /**
+   * Optional timeout in milliseconds for the ingest request.
+   * Defaults to `10000` (10 seconds).
+   */
+  timeoutMs?: number;
 };
 
 /**

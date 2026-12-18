@@ -1,7 +1,7 @@
 {
   "name": "mikrolog",
   "description": "A minimal, structured JSON logger for Node, with optional transports and pluggable metadata providers.",
-  "version": "3.0.0",
+  "version": "3.1.0",
   "author": "Mikael Vesavuori",
   "license": "MIT",
   "type": "module",
@@ -38,7 +38,6 @@
     "/lib"
   ],
   "scripts": {
-    "start": "npx ts-node src/index.ts",
     "test": "npx vitest run --coverage",
     "test:watch": "npx vitest",
     "build": "npm run clean && tsup && mv dist lib",

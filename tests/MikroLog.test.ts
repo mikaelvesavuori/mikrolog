@@ -1,4 +1,4 @@
-import { describe, expect, test } from "vitest";
+import { afterEach, describe, expect, test, vi } from "vitest";
 
 import { MikroLog } from "../src/domain/entities/MikroLog.js";
 
@@ -24,16 +24,18 @@ function cleanObject(object: Record<string, any>) {
   return object;
 }
 
-function setSuccessEndpoint() {
-  process.env.TRANSPORT_ENDPOINT = "https://www.mockachino.com/dfed2c32-a350-4c/success";
-}
+afterEach(() => {
+  vi.unstubAllGlobals();
+  delete process.env.TRANSPORT_ENDPOINT;
+});
 
-function setFailureEndpoint() {
-  process.env.TRANSPORT_ENDPOINT = "https://www.mockachino.com/dfed2c32-a350-4c/error";
-}
+function stubFetch(handler: (url: string, init: RequestInit) => Promise<Response> | Response) {
+  const fetchMock = vi.fn((input: unknown, init?: RequestInit) =>
+    Promise.resolve(handler(String(input), init ?? {})),
+  );
+  vi.stubGlobal("fetch", fetchMock);
 
-function resetTransportEndpoint() {
-  process.env.TRANSPORT_ENDPOINT = "";
+  return fetchMock;
 }
 
 /**
@@ -638,23 +640,18 @@ describe("Prototype pollution protection", () => {
     expect(({} as Record<string, any>).polluted).toBeUndefined();
   });
 
-  test('It should ignore "__proto__" path segments even when they coerce to it', () => {
+  test('It should drop "__proto__" keys from log output entirely', () => {
     MikroLog.reset();
 
+    const payload = JSON.parse('{"user": {"name": "Ada", "__proto__": {"testValue": "123"}}}');
+
     const logger = MikroLog.start();
-    const target: any = {};
+    const response: Record<string, any> = logger.log(payload);
 
-    // Mirrors the advisory payload: a segment coerced to "__proto__"
-    (logger as any).setNestedValue(
-      target,
-      [["__proto__"], "testValue"] as unknown as string[],
-      "123",
-      "123",
-    );
-
+    expect(Object.keys(response.message as Record<string, any>)).toEqual(["user"]);
+    expect(Object.keys((response.message as any).user)).toEqual(["name"]);
     //@ts-expect-error
     expect(Object.prototype.testValue).toBeUndefined();
-    expect(target.testValue).toBeUndefined();
   });
 
   test('It should not tamper object prototypes when enriching with "__proto__" keys', () => {
@@ -672,16 +669,98 @@ describe("Prototype pollution protection", () => {
     expect(Object.getPrototypeOf(response)).toBe(Object.prototype);
   });
 
-  test('It should reject "constructor" as the final key in setNestedValue', () => {
+  test('It should drop "constructor" and "prototype" keys from log output entirely', () => {
+    MikroLog.reset();
+
+    const payload = JSON.parse(
+      '{"user": {"name": "Ada", "constructor": {"prototype": {"polluted": true}}, "prototype": {"polluted": true}}}',
+    );
+
+    const logger = MikroLog.start();
+    const response: Record<string, any> = logger.log(payload);
+
+    expect(Object.keys((response.message as any).user)).toEqual(["name"]);
+    expect(({} as Record<string, any>).polluted).toBeUndefined();
+  });
+});
+
+describe("Robustness", () => {
+  test("It should not throw when static metadata is not JSON-serializable", () => {
+    MikroLog.reset();
+
+    const cyclic: any = { service: "UserSignUp" };
+    cyclic.self = cyclic;
+
+    expect(() => MikroLog.start({ metadataConfig: cyclic })).not.toThrow();
+    const logger = MikroLog.start();
+    expect(() => logger.info("Hello World")).not.toThrow();
+  });
+
+  test("It should not throw when static metadata is not a plain object", () => {
+    MikroLog.reset();
+
+    const logger = MikroLog.start({ metadataConfig: 5 as any });
+    expect(() => logger.info("Hello World")).not.toThrow();
+
+    MikroLog.reset();
+    const arrayLogger = MikroLog.start({ metadataConfig: [1, 2, 3] as any });
+    expect(() => arrayLogger.info("Hello World")).not.toThrow();
+  });
+
+  test("It should keep working when redactedKeys/maskedValues are not string arrays", () => {
+    MikroLog.reset();
+
+    const logger = MikroLog.start({
+      metadataConfig: { redactedKeys: [123] as any, maskedValues: "team" as any, service: "x" },
+    });
+    const response: Record<string, any> = logger.info("Hello World");
+
+    expect(response.service).toBe("x");
+    expect(response.message).toBe("Hello World");
+  });
+
+  test("It should ignore non-finite debug sampling rates", () => {
     MikroLog.reset();
 
     const logger = MikroLog.start();
-    const target: any = {};
+    expect(logger.setDebugSamplingRate(Number.NaN)).toBe(100);
+    expect(logger.setDebugSamplingRate(Number.POSITIVE_INFINITY)).toBe(100);
+    expect(logger.setDebugSamplingRate(150)).toBe(100);
+    expect(logger.setDebugSamplingRate(-5)).toBe(0);
+    expect(logger.setDebugSamplingRate(50)).toBe(50);
+  });
 
-    (logger as any).setNestedValue(target, ["safePath"], "constructor", "polluted");
+  test("It should not throw when the one-time enrichment is cyclic", () => {
+    MikroLog.reset();
 
-    expect(target.safePath).toEqual({});
-    expect(target.safePath.constructor).toBe(Object);
+    const cyclic: any = { a: "b" };
+    cyclic.self = cyclic;
+
+    const logger = MikroLog.start();
+    logger.enrichNext(cyclic);
+    expect(() => logger.info("Hello World")).not.toThrow();
+  });
+
+  test("It should accept a custom transport timeout", () => {
+    MikroLog.reset();
+
+    expect(() => new AxiomTransport({ ...axiomConfig, timeoutMs: 5000 })).not.toThrow();
+    expect(() => new AxiomTransport({ ...axiomConfig, timeoutMs: Number.NaN })).not.toThrow();
+    expect(() => new AxiomTransport({ ...axiomConfig, timeoutMs: -1 })).not.toThrow();
+  });
+
+  test("It should wrap non-Error failures in a TransportError", async () => {
+    MikroLog.reset();
+
+    stubFetch(() => Promise.reject("network gone"));
+
+    const logger = MikroLog.start({ metadataConfig });
+    const transport = new AxiomTransport(axiomConfig);
+    logger.setTransport(transport);
+
+    logger.log("Hello");
+
+    await expect(logger.flushLogs()).rejects.toThrowError(TransportError);
   });
 });
 
@@ -724,6 +803,96 @@ describe("Metadata", () => {
     const cleanedExpected = cleanObject(expected);
 
     expect(cleanedResponse).toEqual(cleanedExpected);
+  });
+});
+
+describe("Redaction and masking inside arrays", () => {
+  test("It should redact keys of objects inside arrays when given a dot-index path", () => {
+    MikroLog.reset();
+    const message = "Hello World";
+
+    const _metadataConfig = JSON.parse(JSON.stringify(metadataConfig));
+    _metadataConfig.auth = {
+      tokens: ["secret-a", "secret-b"],
+      users: [
+        { name: "Ada", password: "pw-ada" },
+        { name: "Grace", password: "pw-grace" },
+      ],
+    };
+    _metadataConfig.redactedKeys = ["auth.users.0.password", "auth.users.1.password"];
+
+    const logger = MikroLog.start({ metadataConfig: _metadataConfig });
+    const response: Record<string, any> = logger.error(message);
+
+    expect(response.auth.users[0]).toEqual({ name: "Ada" });
+    expect(response.auth.users[1]).toEqual({ name: "Grace" });
+    expect(response.auth.tokens).toEqual(["secret-a", "secret-b"]);
+  });
+
+  test("It should mask values inside arrays when given a dot-index path", () => {
+    MikroLog.reset();
+    const message = "Hello World";
+
+    const _metadataConfig = JSON.parse(JSON.stringify(metadataConfig));
+    _metadataConfig.auth = { tokens: ["secret-a", "secret-b"] };
+    _metadataConfig.maskedValues = ["auth.tokens.0"];
+
+    const logger = MikroLog.start({ metadataConfig: _metadataConfig });
+    const response: Record<string, any> = logger.error(message);
+
+    expect(response.auth.tokens).toEqual(["MASKED", "secret-b"]);
+  });
+
+  test("It should redact array elements when given a dot-index path", () => {
+    MikroLog.reset();
+    const message = "Hello World";
+
+    const _metadataConfig = JSON.parse(JSON.stringify(metadataConfig));
+    _metadataConfig.auth = { tokens: ["secret-a", "secret-b", "keep-me"] };
+    _metadataConfig.redactedKeys = ["auth.tokens.0", "auth.tokens.1"];
+
+    const logger = MikroLog.start({ metadataConfig: _metadataConfig });
+    const response: Record<string, any> = logger.error(message);
+
+    expect(response.auth.tokens).toEqual(["keep-me"]);
+  });
+
+  test("It should not crash on cyclic message objects", () => {
+    MikroLog.reset();
+    const message = "Hello World";
+
+    const logger = MikroLog.start({ metadataConfig });
+    const cyclic: any = { note: message };
+    cyclic.self = cyclic;
+
+    expect(() => logger.info(cyclic)).not.toThrow();
+  });
+
+  test("It should not crash on BigInt message values", () => {
+    MikroLog.reset();
+
+    const logger = MikroLog.start({ metadataConfig });
+
+    expect(() => logger.info({ big: 10n } as any)).not.toThrow();
+  });
+
+  test("It should redact keys at any nesting depth, including inside arrays within objects", () => {
+    MikroLog.reset();
+
+    const logger = MikroLog.start({
+      metadataConfig: { redactedKeys: ["message.payload.groups.1.secret"] },
+    });
+    const response: Record<string, any> = logger.info({
+      payload: {
+        groups: [
+          { secret: "keep-redaction-off", name: "a" },
+          { secret: "must-be-redacted", name: "b" },
+        ],
+      },
+    });
+
+    expect((response.message as any).payload.groups[0].secret).toBe("keep-redaction-off");
+    expect((response.message as any).payload.groups[1]).toEqual({ name: "b" });
   });
 });
 
@@ -923,7 +1092,8 @@ describe("Transports", () => {
   describe("Axiom transport", () => {
     test("It should use the Axiom transport successfully", async () => {
       MikroLog.reset();
-      setSuccessEndpoint();
+
+      const fetchMock = stubFetch(() => new Response("", { status: 200 }));
 
       const logger = MikroLog.start({ metadataConfig });
       const transport = new AxiomTransport(axiomConfig);
@@ -936,12 +1106,51 @@ describe("Transports", () => {
       await logger.flushLogs();
       expect(MikroLog.logBuffer.length).toBe(0);
 
-      resetTransportEndpoint();
-    }, 10000);
+      expect(fetchMock).toHaveBeenCalledTimes(1);
+      const [url, init] = fetchMock.mock.calls[0] as unknown as [string, RequestInit];
+      expect(url).toBe("https://api.axiom.co/v1/datasets/test/ingest");
+      expect((init.headers as Record<string, string>).Authorization).toBe("Bearer abc123");
+      expect((init.headers as Record<string, string>)["Content-Type"]).toBe("application/json");
+      expect(JSON.parse(String(init.body))).toHaveLength(2);
+    });
+
+    test("It should encode the dataset when building the ingest URL", async () => {
+      MikroLog.reset();
+
+      const fetchMock = stubFetch(() => new Response("", { status: 200 }));
+
+      const logger = MikroLog.start({ metadataConfig });
+      const transport = new AxiomTransport({ auth: "abc123", dataset: "my/dataset name" });
+      logger.setTransport(transport);
+
+      logger.log("Hello");
+      await logger.flushLogs();
+
+      const [url] = fetchMock.mock.calls[0] as unknown as [string, RequestInit];
+      expect(url).toBe("https://api.axiom.co/v1/datasets/my%2Fdataset%20name/ingest");
+    });
+
+    test("It should honor the TRANSPORT_ENDPOINT override", async () => {
+      MikroLog.reset();
+      process.env.TRANSPORT_ENDPOINT = "https://logs.example.com/ingest";
+
+      const fetchMock = stubFetch(() => new Response("", { status: 200 }));
+
+      const logger = MikroLog.start({ metadataConfig });
+      const transport = new AxiomTransport(axiomConfig);
+      logger.setTransport(transport);
+
+      logger.log("Hello");
+      await logger.flushLogs();
+
+      const [url] = fetchMock.mock.calls[0] as unknown as [string, RequestInit];
+      expect(url).toBe("https://logs.example.com/ingest");
+    });
 
     test("It should use the Axiom transport and throw a TransportError if getting a non-success code", async () => {
       MikroLog.reset();
-      setFailureEndpoint();
+
+      stubFetch(() => new Response("nope", { status: 500, statusText: "Internal Server Error" }));
 
       const logger = MikroLog.start({ metadataConfig });
       const transport = new AxiomTransport(axiomConfig);
@@ -950,9 +1159,25 @@ describe("Transports", () => {
       logger.log("Hello");
       logger.log("World");
 
-      expect(async () => await logger.flushLogs()).rejects.toThrowError(TransportError);
+      const error = await logger.flushLogs().catch((caught: unknown) => caught);
+      expect(error).toBeInstanceOf(TransportError);
+      expect((error as TransportError).statusCode).toBe(500);
+    });
 
-      resetTransportEndpoint();
+    test("It should throw a TransportError when the request fails (e.g. network or timeout)", async () => {
+      MikroLog.reset();
+
+      stubFetch(() => {
+        throw new TypeError("fetch failed");
+      });
+
+      const logger = MikroLog.start({ metadataConfig });
+      const transport = new AxiomTransport(axiomConfig);
+      logger.setTransport(transport);
+
+      logger.log("Hello");
+
+      await expect(logger.flushLogs()).rejects.toThrowError(TransportError);
     });
 
     test("It should throw a TransportError if missing a configuration in the Axiom transports", async () => {
